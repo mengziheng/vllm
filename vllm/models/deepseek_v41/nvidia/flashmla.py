@@ -24,7 +24,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
 from vllm.v1.attention.ops.flashmla import (
@@ -70,13 +70,30 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     backend_cls = DeepseekV4FlashMLABackend
     swa_backend_cls = DeepseekSparseSWAFlashMLABackend
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
+        super().__init__(vllm_config, *args, **kwargs)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
         register_dsv41_o_proj_warmup(self)
         self._prefill_num_heads = self._get_prefill_num_heads()
+        self._enable_prefill_full_cg = (
+            vllm_config.compilation_config.enable_prefill_full_cudagraph
+        )
+        self._max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        raw_pf_sizes = vllm_config.compilation_config.prefill_full_cudagraph_token_sizes
+        self._max_prefill_full_cg_tokens = min(
+            self.max_num_batched_tokens,
+            max(raw_pf_sizes) if raw_pf_sizes else 2048,
+        )
+        raw_pf_reqs = (
+            vllm_config.compilation_config.prefill_full_cudagraph_request_buckets
+        )
+        self._max_prefill_full_cg_reqs = min(
+            self._max_num_seqs,
+            self._max_prefill_full_cg_tokens // 2,
+            max(raw_pf_reqs) if raw_pf_reqs else 128,
+        )
 
     def _get_prefill_num_heads(self) -> int:
         return (
@@ -129,6 +146,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 // self.compress_ratio
             )
             M = N + self.window_size + self.max_num_batched_tokens
+            kv_rows = self.PREFILL_CHUNK_SIZE * M
+            if self._enable_prefill_full_cg:
+                max_t = self._max_prefill_full_cg_tokens
+                for r in {1, 8, 32, 128, self._max_prefill_full_cg_reqs}:
+                    if 1 <= r <= self._max_prefill_full_cg_reqs:
+                        max_ctx = min(max_t, 512) if r >= 32 else max_t
+                        _, static_m = self._static_prefill_dims(max_ctx, max_t)
+                        kv_rows = max(kv_rows, r * static_m)
             if swa_only:
                 top_k = 0
             else:
@@ -136,7 +161,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 top_k = self.topk_indices_buffer.shape[-1]
             combined_topk = round_up(top_k + self.window_size, 128)
             current_workspace_manager().get_simultaneous(
-                ((self.PREFILL_CHUNK_SIZE, M, q.shape[-1]), torch.bfloat16),
+                ((kv_rows, q.shape[-1]), torch.bfloat16),
                 ((self.max_num_batched_tokens, combined_topk), torch.int32),
                 ((self.max_num_batched_tokens,), torch.int32),
             )
@@ -278,6 +303,92 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             out=output.unsqueeze(1),
         )
 
+    def _static_prefill_dims(
+        self, max_ctx: int, num_prefill_tokens: int
+    ) -> tuple[int, int]:
+        swa_only = self.compress_ratio == 0
+        max_ctx = min(self.max_model_len, max_ctx)
+        static_n = 0 if swa_only else cdiv(max_ctx, self.compress_ratio)
+        static_gather = min(max_ctx, num_prefill_tokens + self.window_size - 1)
+        return static_n, static_n + static_gather
+
+    def _forward_prefill_static(
+        self,
+        q: torch.Tensor,
+        compressed_k_cache: torch.Tensor | None,
+        swa_k_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: DeepseekV4FlashMLAMetadata | None,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+    ) -> None:
+        assert swa_metadata.prefill_static_max_seq_len is not None
+        swa_only = self.compress_ratio == 0
+        r = swa_metadata.num_prefills
+        t = swa_metadata.num_prefill_tokens
+        seq_lens = swa_metadata.prefill_seq_lens
+        gather_lens = swa_metadata.prefill_gather_lens
+        query_start_loc = swa_metadata.query_start_loc
+        assert seq_lens is not None
+        assert gather_lens is not None
+        assert query_start_loc is not None
+        assert self.topk_indices_buffer is not None
+
+        topk_indices = self.topk_indices_buffer[:t]
+        top_k = 0 if swa_only else topk_indices.shape[-1]
+        combined_topk = round_up(top_k + self.window_size, 128)
+        static_n, static_m = self._static_prefill_dims(
+            swa_metadata.prefill_static_max_seq_len, t
+        )
+        kv_buf, combined_indices_out, combined_lens_out = (
+            current_workspace_manager().get_simultaneous(
+                ((r, static_m, q.shape[-1]), torch.bfloat16),
+                ((t, combined_topk), torch.int32),
+                ((t,), torch.int32),
+            )
+        )
+        if not swa_only:
+            assert attn_metadata is not None
+            dequantize_and_gather_k_cache(
+                kv_buf,
+                compressed_k_cache,
+                seq_lens=seq_lens[:r] // self.compress_ratio,
+                gather_lens=None,
+                block_table=attn_metadata.block_table[:r],
+                block_size=attn_metadata.block_size // self.compress_ratio,
+                offset=0,
+            )
+        dequantize_and_gather_k_cache(
+            kv_buf,
+            swa_k_cache,
+            seq_lens=seq_lens[:r],
+            gather_lens=gather_lens[:r],
+            block_table=swa_metadata.block_table[:r],
+            block_size=swa_metadata.block_size,
+            offset=static_n,
+        )
+        combined_lens_out.zero_()
+        combined_indices, combined_lens = combine_topk_swa_indices(
+            topk_indices,
+            query_start_loc[: r + 1],
+            seq_lens[:r],
+            gather_lens[:r],
+            self.window_size,
+            self.compress_ratio,
+            top_k,
+            static_m,
+            static_n,
+            out=(combined_indices_out, combined_lens_out),
+        )
+        flash_mla_sparse_fwd(
+            q=q[:t, : self._prefill_num_heads],
+            kv=kv_buf.view(-1, 1, q.shape[-1]),
+            indices=combined_indices.unsqueeze(1),
+            sm_scale=self.scale,
+            attn_sink=self.attn_sink[: self._prefill_num_heads],
+            topk_length=combined_lens,
+            out=output[:t, : self._prefill_num_heads],
+        )
+
     def _forward_prefill(
         self,
         q: torch.Tensor,
@@ -288,6 +399,16 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
         swa_metadata: "DeepseekSparseSWAMetadata",
     ) -> None:
+        if swa_metadata.prefill_static_max_seq_len is not None:
+            self._forward_prefill_static(
+                q=q,
+                compressed_k_cache=compressed_k_cache,
+                swa_k_cache=swa_k_cache,
+                output=output,
+                attn_metadata=attn_metadata,
+                swa_metadata=swa_metadata,
+            )
+            return
         swa_only = self.compress_ratio == 0
 
         num_prefill_tokens = swa_metadata.num_prefill_tokens

@@ -471,6 +471,13 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads ``rswa_window`` from model config."""
 
+    prefill_static_max_seq_len: int | None = None
+    """Static upper bound on per-request sequence length when building metadata
+    for a pure-prefill FULL CUDA graph bucket; None on normal paths."""
+    prefill_static_total_kv: int | None = None
+    """Static upper bound on total uncompressed KV tokens across the batch for
+    a pure-prefill FULL CUDA graph bucket; None on normal paths."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 

@@ -554,3 +554,52 @@ def test_dp_ranks_pad_to_one_replay_graph(dp_state):
     assert is_padding[len(REPLAY_ROWS) :].all()
     dp_metadata = replay.forward_context.dp_metadata
     assert dp_metadata.num_tokens_across_dp_cpu.tolist() == [512, 512]
+
+
+def test_remove_request_clears_keeps_rows_and_replay_start(state):
+    """Removing a scoring request clears its slot so later dummy/generation
+    batches reusing that slot still trim."""
+    params = SamplingParams(prompt_logprobs=1)
+    state.add_request(
+        0, SimpleNamespace(req_id="score_req", replay_start=64, sampling_params=params)
+    )
+    assert state._keeps_rows_np[0] and state._replay_start_np[0] == 64
+
+    state.remove_request("score_req")
+    assert not state._keeps_rows_np[0] and state._replay_start_np[0] == 0
+
+
+def test_prefill_full_cudagraph_trims_to_static_padded_window(state):
+    """Pure-prefill FULL graphs build a static `R_padded * window` replay batch
+    with scratch index `T_padded` for unused tail slots, and ignore stale
+    `_keeps_rows_np` during graph capture."""
+    state.vllm_config.compilation_config.enable_prefill_full_cudagraph = True
+    state._keeps_rows_np[0] = True  # stale profiling flag ignored when for_capture=True
+
+    base = _input_batch([300], [300], [True], num_tokens_after_padding=512)
+    qsl_padded = torch.tensor([0, 300, 300], dtype=torch.int32, device=DEVICE)
+    batch = replace(
+        base,
+        num_reqs=1,
+        num_reqs_after_padding=2,
+        query_start_loc=qsl_padded,
+        query_start_loc_np=np.array([0, 300, 300], dtype=np.int32),
+        seq_lens=torch.tensor([300, 0], dtype=torch.int32, device=DEVICE),
+        seq_lens_cpu_upper_bound=torch.tensor([300, 0], dtype=torch.int32),
+        has_prefill=True,
+        decode_graph_eligible=False,
+    )
+    state.prepare_attn(
+        batch,
+        CUDAGraphMode.FULL,
+        BLOCK_TABLES,
+        _slot_mappings(512),
+        [],
+        GROUPS,
+        for_capture=True,
+    )
+    replay = state.decoder_replay_layers.replay_batch
+    assert replay is not None and replay.padded_scatter
+    assert replay.rows.shape == (2 * WINDOW,)
+    assert replay.rows[:WINDOW].tolist() == list(range(300 - WINDOW, 300))
+    assert (replay.rows[WINDOW:] == 512).all()

@@ -12,6 +12,7 @@ from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.logger import init_logger
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -19,6 +20,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -35,6 +37,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -211,6 +215,7 @@ class DeepseekV41ModelState(DefaultModelState):
             )
 
         # Per request state index; batches gather from it (see prepare_attn).
+        self._req_id_to_index: dict[str, int] = {}
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
         self._replay_start = torch.zeros(
             max_local_reqs, dtype=torch.int32, device=device
@@ -283,6 +288,9 @@ class DeepseekV41ModelState(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
+        req_id = getattr(new_req_data, "req_id", None)
+        if req_id is not None:
+            self._req_id_to_index[req_id] = req_index
         self._replay_start_np[req_index] = new_req_data.replay_start
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
@@ -293,6 +301,86 @@ class DeepseekV41ModelState(DefaultModelState):
                     or params.prompt_logprob_token_ids is not None
                 )
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
+
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        req_index = self._req_id_to_index.pop(req_id, None)
+        if req_index is not None:
+            self._replay_start_np[req_index] = 0
+            if self.decoder_replay_layers is not None:
+                self._keeps_rows_np[req_index] = False
+
+    def teardown_profiling_state(self) -> None:
+        super().teardown_profiling_state()
+        if self.decoder_replay_layers is not None:
+            self._replay_attn_groups = None
+            self._keeps_rows_np.fill(False)
+        self._replay_start_np.fill(0)
+        self._req_id_to_index.clear()
+
+    def supports_prefill_full_cudagraph(
+        self, attn_groups: list[list[AttentionGroup]]
+    ) -> bool:
+        del attn_groups
+        from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+        from vllm.models.deepseek_v41.nvidia.flashmla import (
+            DeepseekV4FlashMLAAttention,
+        )
+
+        pcfg = self.vllm_config.parallel_config
+        reason: str | None = None
+        if not current_platform.is_device_capability_family(90):
+            reason = "SM90 is required"
+        elif self.pcp_size > 1 or pcfg.decode_context_parallel_size > 1:
+            reason = "context parallelism (PCP/DCP) is enabled"
+        elif pcfg.data_parallel_size > 1 or pcfg.enable_expert_parallel:
+            reason = "data or expert parallelism is enabled"
+        elif pcfg.pipeline_parallel_size > 1 or pcfg.use_ubatching:
+            reason = "pipeline parallelism or microbatching is enabled"
+        elif self.vllm_config.speculative_config is not None:
+            reason = "speculative decoding is enabled"
+        elif self.vllm_config.lora_config is not None:
+            reason = "LoRA is enabled"
+        elif self.vllm_config.attention_config.indexer_sparse_logits:
+            reason = "indexer_sparse_logits is enabled"
+        else:
+            attn_layers = [
+                m for m in self.model.modules() if isinstance(m, DeepseekV4Attention)
+            ]
+            if not attn_layers or not all(
+                isinstance(m, DeepseekV4FlashMLAAttention) for m in attn_layers
+            ):
+                reason = "attention layer is not DeepseekV4FlashMLAAttention"
+        if reason is not None:
+            logger.warning_once(
+                "Prefill FULL CUDA graph disabled for DeepSeek-V4.1: %s.", reason
+            )
+            return False
+        return True
+
+    def is_prefill_full_cudagraph_batch_eligible(
+        self,
+        batch_req_state: Any,
+        req_states: RequestState,
+        scheduler_output: Any,
+        decode_query_len: int,
+    ) -> bool:
+        sched_toks = batch_req_state.num_scheduled_tokens
+        if len(sched_toks) == 0 or not bool((sched_toks > decode_query_len).all()):
+            return False
+        if scheduler_output.scheduled_encoder_inputs:
+            return False
+        if self.supports_mm_inputs and self.encoder_cache is not None:
+            mm_features = self.encoder_cache.mm_features
+            if any(mm_features.get(rid) for rid in batch_req_state.req_ids):
+                return False
+        idx_map = batch_req_state.idx_mapping_np
+        if int(req_states.num_computed_tokens_np[idx_map].sum()) != 0:
+            return False
+        return not (
+            self.decoder_replay_layers is not None
+            and bool(self._keeps_rows_np[idx_map].any())
+        )
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
@@ -341,6 +429,8 @@ class DeepseekV41ModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        prefill_static_max_seq_len: int | None = None,
+        prefill_static_total_kv: int | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:
             specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
@@ -372,6 +462,28 @@ class DeepseekV41ModelState(DefaultModelState):
                 self._copy_attn_groups(attn_groups, {layers.first_swa_prefix}),
             )
         window, cacheable_groups = self._replay
+        if (
+            cudagraph_mode == CUDAGraphMode.FULL
+            and input_batch.has_prefill
+            and not input_batch.decode_graph_eligible
+            and bool(
+                getattr(
+                    self.vllm_config.compilation_config,
+                    "enable_prefill_full_cudagraph",
+                    False,
+                )
+            )
+        ):
+            return self._prepare_prefill_full_cg_attn(
+                input_batch=input_batch,
+                block_tables=block_tables,
+                slot_mappings=slot_mappings,
+                attn_groups=attn_groups,
+                kv_cache_config=kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
         replay_start: torch.Tensor | None = None
         if window or self.decoder_replay_layers is not None:
             num_reqs = input_batch.num_reqs
@@ -421,6 +533,8 @@ class DeepseekV41ModelState(DefaultModelState):
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            prefill_static_max_seq_len=prefill_static_max_seq_len,
+            prefill_static_total_kv=prefill_static_total_kv,
         )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
@@ -670,9 +784,205 @@ class DeepseekV41ModelState(DefaultModelState):
             )
 
         if self.replay_cudagraphs is not None:
-            # profile_only captures use pre-KV-cache groups: drop the cache.
-            self._replay_attn_groups = None
             self.replay_cudagraphs.capture_replay_graphs(prepare, stream)
+
+    def _prepare_prefill_full_cg_attn(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool,
+        ubatch_idx: int,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None,
+    ) -> dict[str, Any]:
+        assert self._replay is not None
+        window, cacheable_groups = self._replay
+        num_reqs_padded = input_batch.num_reqs_after_padding
+        num_reqs_actual = input_batch.num_reqs
+        t_padded = input_batch.num_tokens_after_padding
+        static_max_seq = min(t_padded, 512) if num_reqs_padded >= 32 else t_padded
+
+        replay_start: torch.Tensor | None = None
+        if window or self.decoder_replay_layers is not None:
+            replay_start_np = np.zeros(num_reqs_padded, dtype=np.int32)
+            if not for_capture:
+                replay_start_np[:num_reqs_actual] = np.where(
+                    input_batch.is_prefilling_np[:num_reqs_actual],
+                    self._replay_start_np[input_batch.idx_mapping_np[:num_reqs_actual]],
+                    0,
+                ).astype(np.int32)
+            replay_start = self._upload_replay_start(replay_start_np, num_reqs_padded)
+            if window and replay_start_np[:num_reqs_actual].any():
+                _pad_replayed_slots_kernel[(num_reqs_actual,)](
+                    slot_mappings,
+                    slot_mappings.stride(0),
+                    cacheable_groups,
+                    input_batch.query_start_loc,
+                    input_batch.positions,
+                    replay_start,
+                    window,
+                    PAD_SLOT_ID,
+                    NUM_GROUPS=cacheable_groups.numel(),
+                    BLOCK=1024,
+                )
+            assert model_specific_attn_metadata is None
+            model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+
+        attn_metadata = self._build_attn_metadata(
+            input_batch,
+            CUDAGraphMode.FULL,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            prefill_static_max_seq_len=static_max_seq,
+            prefill_static_total_kv=t_padded,
+        )
+
+        layers = self.decoder_replay_layers
+        if layers is not None:
+            layers.replay_batch = None
+            t_replay = num_reqs_padded * layers.window
+            keeps_any = (
+                False
+                if for_capture
+                else bool(
+                    self._keeps_rows_np[
+                        input_batch.idx_mapping_np[:num_reqs_actual]
+                    ].any()
+                )
+            )
+            if not keeps_any and t_replay < t_padded:
+                assert replay_start is not None
+                query_lens = np.diff(
+                    input_batch.query_start_loc_np[: num_reqs_actual + 1]
+                )
+                kept_lens = np.minimum(query_lens, layers.window)
+                actual_kept = int(kept_lens.sum())
+
+                kept_qsl_np = np.full(num_reqs_padded + 1, actual_kept, dtype=np.int32)
+                kept_qsl_np[0] = 0
+                np.cumsum(kept_lens, out=kept_qsl_np[1 : num_reqs_actual + 1])
+
+                dropped_np = np.zeros(num_reqs_padded + 1, dtype=np.int32)
+                dropped_np[: num_reqs_actual + 1] = (
+                    input_batch.query_start_loc_np[: num_reqs_actual + 1]
+                    - kept_qsl_np[: num_reqs_actual + 1]
+                )
+                dropped_before = self._dropped_before.copy_to_uva(dropped_np)
+
+                assert self._kept_slot_mappings is not None
+                kept_slot_mappings = self._kept_slot_mappings[:, :t_replay]
+                kept_slot_mappings.fill_(PAD_SLOT_ID)
+                self._kept_rows[:t_replay].fill_(t_padded)
+                self._kept_positions[:t_replay].zero_()
+                self._kept_kv_start[:num_reqs_padded].zero_()
+                self._kept_query_start_loc[: num_reqs_padded + 1].fill_(actual_kept)
+
+                _gather_replay_batch_kernel[(num_reqs_actual,)](
+                    input_batch.query_start_loc,
+                    dropped_before,
+                    input_batch.seq_lens,
+                    replay_start,
+                    input_batch.positions,
+                    slot_mappings,
+                    slot_mappings.stride(0),
+                    self._kept_rows,
+                    self._kept_query_start_loc,
+                    self._kept_positions,
+                    kept_slot_mappings,
+                    kept_slot_mappings.stride(0),
+                    self._kept_kv_start,
+                    layers.window,
+                    NUM_GROUPS=slot_mappings.shape[0],
+                    BLOCK=1024,
+                )
+                self._kept_query_start_loc[
+                    num_reqs_actual + 1 : num_reqs_padded + 1
+                ] = actual_kept
+
+                kept_seq_lens_cpu = torch.zeros(num_reqs_padded, dtype=torch.int32)
+                kept_seq_lens_cpu[:num_reqs_actual] = (
+                    input_batch.seq_lens_cpu_upper_bound[:num_reqs_actual]
+                )
+                kept_sched = np.zeros(num_reqs_padded, dtype=np.int32)
+                kept_sched[:num_reqs_actual] = kept_lens
+
+                num_real = 0 if for_capture else actual_kept
+                is_padding = self._kept_is_padding[:t_replay]
+                is_padding[:num_real].fill_(False)
+                is_padding[num_real:].fill_(True)
+
+                kept_batch = replace(
+                    input_batch,
+                    num_reqs=num_reqs_padded,
+                    num_reqs_after_padding=num_reqs_padded,
+                    num_scheduled_tokens=kept_sched,
+                    num_tokens=t_replay,
+                    num_tokens_after_padding=t_replay,
+                    query_start_loc=self._kept_query_start_loc[: num_reqs_padded + 1],
+                    query_start_loc_np=kept_qsl_np,
+                    seq_lens_cpu_upper_bound=kept_seq_lens_cpu,
+                    max_query_len=layers.window,
+                    positions=self._kept_positions[:t_replay],
+                    is_padding=is_padding,
+                    fast_prefill=None,
+                )
+                if self._replay_attn_groups is None:
+                    self._replay_attn_groups = (
+                        self._copy_attn_groups(attn_groups, layers.metadata_prefixes),
+                        self._copy_attn_groups(attn_groups, {layers.first_swa_prefix}),
+                    )
+                replay_groups, first_swa_groups = self._replay_attn_groups
+                replay_attn_meta = self._build_attn_metadata(
+                    kept_batch,
+                    CUDAGraphMode.FULL,
+                    block_tables,
+                    kept_slot_mappings,
+                    replay_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    model_specific_attn_metadata=ReplayAttnMetadata(
+                        self._kept_kv_start[:num_reqs_padded]
+                    ),
+                    prefill_static_max_seq_len=static_max_seq,
+                    prefill_static_total_kv=t_padded,
+                )
+                first_swa = layers.first_swa_prefix
+                replay_attn_meta[first_swa] = self._build_attn_metadata(
+                    kept_batch,
+                    CUDAGraphMode.FULL,
+                    block_tables,
+                    kept_slot_mappings,
+                    first_swa_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
+                    prefill_static_max_seq_len=static_max_seq,
+                    prefill_static_total_kv=t_padded,
+                )[first_swa]
+                layers.replay_batch = ReplayBatch(
+                    self._kept_rows[:t_replay],
+                    create_forward_context(
+                        replay_attn_meta,
+                        self.vllm_config,
+                        dp_metadata=None,
+                        is_padding=is_padding,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                        batch_descriptor=BatchDescriptor(num_tokens=t_replay),
+                        slot_mapping=build_slot_mappings_by_layer(
+                            kept_slot_mappings, kv_cache_config
+                        ),
+                    ),
+                    None,
+                    padded_scatter=True,
+                )
+        return attn_metadata
 
     def _kept_input_batch(
         self,

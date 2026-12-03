@@ -174,6 +174,8 @@ class DefaultModelState(ModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        prefill_static_max_seq_len: int | None = None,
+        prefill_static_total_kv: int | None = None,
     ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
@@ -191,7 +193,9 @@ class DefaultModelState(ModelState):
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
-        if for_capture:
+        if prefill_static_max_seq_len is not None:
+            max_seq_len = prefill_static_max_seq_len
+        elif for_capture:
             # Capture with worst-case max_seq_len so the graph is valid at any replay.
             max_seq_len = self.max_model_len
         else:
@@ -238,6 +242,8 @@ class DefaultModelState(ModelState):
             mm_req_doc_ranges=req_doc_ranges,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            prefill_static_max_seq_len=prefill_static_max_seq_len,
+            prefill_static_total_kv=prefill_static_total_kv,
             req_idx=input_batch.idx_mapping_np,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,

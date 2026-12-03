@@ -174,6 +174,26 @@ class ModelState(ABC):
     ) -> None:
         return None
 
+    def teardown_profiling_state(self) -> None:
+        """Reset any state cached during memory-profiling dummy captures."""
+        return None
+
+    def supports_prefill_full_cudagraph(
+        self, attn_groups: list[list[AttentionGroup]]
+    ) -> bool:
+        """Whether this model state supports pure-prefill FULL CUDA graphs."""
+        return False
+
+    def is_prefill_full_cudagraph_batch_eligible(
+        self,
+        batch_req_state: Any,
+        req_states: RequestState,
+        scheduler_output: Any,
+        decode_query_len: int,
+    ) -> bool:
+        """Whether the current real batch can dispatch to a pure-prefill FULL graph."""
+        return False
+
     @abstractmethod
     def prepare_inputs_embeds(
         self,

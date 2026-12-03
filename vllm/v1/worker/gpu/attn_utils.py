@@ -491,6 +491,8 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | torch.Tensor | Mapping[int, bool] = True,
     rswa_prefix_lens: torch.Tensor | None = None,
+    prefill_static_max_seq_len: int | None = None,
+    prefill_static_total_kv: int | None = None,
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
@@ -562,6 +564,8 @@ def build_attn_metadata(
             is_prefilling=group_is_prefilling,
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
+            prefill_static_max_seq_len=prefill_static_max_seq_len,
+            prefill_static_total_kv=prefill_static_total_kv,
             req_idx=req_idx,
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
@@ -578,10 +582,6 @@ def build_attn_metadata(
                 metadata = attn_metadata_builder.update_block_table(
                     cached_metadata[reuse_key], block_table, slot_mapping
                 )
-            elif for_cudagraph_capture:
-                metadata = attn_group.build_metadata_for_cudagraph_capture(
-                    common_attn_metadata, ubatch_idx
-                )
             else:
                 attn_metadata_extra_kwargs = (
                     model_specific_attn_metadata.get_extra_attn_kwargs(
@@ -591,9 +591,18 @@ def build_attn_metadata(
                     if model_specific_attn_metadata is not None
                     else {}
                 )
-                metadata = attn_group.build_metadata(
-                    common_attn_metadata, ubatch_idx, **attn_metadata_extra_kwargs
-                )
+                if for_cudagraph_capture:
+                    metadata = attn_group.build_metadata_for_cudagraph_capture(
+                        common_attn_metadata,
+                        ubatch_idx,
+                        **attn_metadata_extra_kwargs,
+                    )
+                else:
+                    metadata = attn_group.build_metadata(
+                        common_attn_metadata,
+                        ubatch_idx,
+                        **attn_metadata_extra_kwargs,
+                    )
             if reuse_key is not None and reuse_key not in cached_metadata:
                 cached_metadata[reuse_key] = metadata
             for layer_name in attn_group.layer_names:

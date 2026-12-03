@@ -772,6 +772,26 @@ class CompilationConfig:
     GPUs, otherwise the platform's default `max_cudagraph_capture_size`; at most
     `max_num_batched_tokens`. More and wider graphs take memory from the KV
     cache and lengthen startup."""
+    enable_prefill_full_cudagraph: bool = False
+    """Capture pure-prefill batches into monolithic `CUDAGraphMode.FULL` graphs
+    keyed by `(num_tokens, num_reqs)` when supported by the model state and
+    attention backends. Eliminates per-layer Python dispatch breaks during
+    prefill at the cost of additional CUDA graph pool memory."""
+    prefill_full_cudagraph_token_sizes: list[int] | None = None
+    """Token bucket sizes for pure-prefill FULL CUDA graphs. None (default)
+    uses `[256, 384, 512, 768, 1024, 1536, 2048]` bounded by
+    `max_num_batched_tokens`."""
+    prefill_full_cudagraph_request_buckets: list[int] | None = None
+    """Request-count bucket sizes for pure-prefill FULL CUDA graphs. None
+    (default) uses `[1, 8, 32, 128]` bounded by `max_num_seqs`."""
+    prefill_full_cudagraph_max_padding_ratio: float = Field(default=1.35, gt=1.0)
+    """Maximum `padded_tokens / actual_tokens` ratio allowed when dispatching
+    pure-prefill batches into FULL CUDA graph buckets at or above
+    `prefill_full_cudagraph_padding_gate_min_tokens`."""
+    prefill_full_cudagraph_padding_gate_min_tokens: int = Field(default=1025, ge=0)
+    """Minimum bucket token count at which
+    `prefill_full_cudagraph_max_padding_ratio` is enforced. Smaller buckets
+    remain CPU-dispatch-bound and always use FULL graphs when eligible."""
     decode_cudagraph_capture_request_sizes: list[int] | None = None
     """Request counts of the FULL CUDA graphs for uniform decode batches, whose
     requests all have the same query length `q`: `1 + num_speculative_tokens`

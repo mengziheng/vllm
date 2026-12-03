@@ -725,6 +725,7 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    static_prefill_full_cg: bool = False
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -1173,6 +1174,123 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
 
+        self.cg_max_kv_tokens = 0
+        self.cg_cu_seq_lens: torch.Tensor | None = None
+        self.cg_token_to_seq: torch.Tensor | None = None
+        self.cg_cu_seqlen_ks: torch.Tensor | None = None
+        self.cg_cu_seqlen_ke: torch.Tensor | None = None
+        if self.vllm_config.compilation_config.enable_prefill_full_cudagraph:
+            max_reqs = scheduler_config.max_num_seqs
+            max_tokens = scheduler_config.max_num_batched_tokens
+            max_model_len = self.vllm_config.model_config.max_model_len
+            raw_kv_cap = (
+                max(max_tokens, min(max_model_len, 8192)) * 2 // self.compress_ratio
+            )
+            self.cg_max_kv_tokens = max(
+                1, min(self.max_prefill_buffer_size, raw_kv_cap)
+            )
+            self.cg_cu_seq_lens = torch.zeros(
+                max_reqs + 1, dtype=torch.int32, device=self.device
+            )
+            self.cg_token_to_seq = torch.zeros(
+                self.cg_max_kv_tokens, dtype=torch.int32, device=self.device
+            )
+            self.cg_cu_seqlen_ks = torch.zeros(
+                max_tokens, dtype=torch.int32, device=self.device
+            )
+            self.cg_cu_seqlen_ke = torch.zeros(
+                max_tokens, dtype=torch.int32, device=self.device
+            )
+
+    def _build_static_prefill_full_cg(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        compressed_slot_mapping: torch.Tensor,
+        num_reqs: int,
+        num_tokens: int,
+    ) -> DeepseekV32IndexerMetadata:
+        assert common_attn_metadata.prefill_static_max_seq_len is not None
+        assert self.cg_cu_seq_lens is not None
+        assert self.cg_token_to_seq is not None
+        assert self.cg_cu_seqlen_ks is not None
+        assert self.cg_cu_seqlen_ke is not None
+
+        seq_lens = common_attn_metadata.seq_lens
+        query_start_loc = common_attn_metadata.query_start_loc
+        block_table = common_attn_metadata.block_table_tensor
+        compressed_seq_lens = (
+            seq_lens[:num_reqs] // self.compress_ratio
+            if self.compress_ratio > 1
+            else seq_lens[:num_reqs]
+        )
+        cu_seq_lens = self.cg_cu_seq_lens[: num_reqs + 1]
+        cu_seq_lens[:1].zero_()
+        torch.cumsum(compressed_seq_lens, dim=0, out=cu_seq_lens[1:])
+
+        total_kv_bound = common_attn_metadata.prefill_static_total_kv or num_tokens
+        k_cap = max(
+            1,
+            min(
+                self.cg_max_kv_tokens,
+                triton.cdiv(total_kv_bound, self.compress_ratio),
+            ),
+        )
+        max_seq_bound = common_attn_metadata.prefill_static_max_seq_len
+        token_to_seq = self.cg_token_to_seq[:k_cap]
+        ks = self.cg_cu_seqlen_ks[:num_tokens]
+        ke = self.cg_cu_seqlen_ke[:num_tokens]
+        ks.zero_()
+        ke.zero_()
+
+        _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+            query_start_loc[: num_reqs + 1],
+            seq_lens[:num_reqs],
+            cu_seq_lens,
+            cu_seq_lens,
+            token_to_seq,
+            ks,
+            ke,
+            0,
+            num_tokens,
+            self.dcp_rank,
+            self.dcp_world_size,
+            self.compressed_cp_interleave_size,
+            num_reqs=num_reqs,
+            COMPRESS_RATIO=self.compress_ratio,
+        )
+        chunk = DeepseekV32IndexerPrefillChunkMetadata(
+            block_table=block_table[:num_reqs],
+            cu_seqlen_ks=ks,
+            cu_seqlen_ke=ke,
+            cu_seq_lens=cu_seq_lens,
+            token_to_seq=token_to_seq,
+            total_seq_lens=k_cap,
+            max_seqlen_k=k_cap,
+            token_start=0,
+            token_end=num_tokens,
+            num_reqs=num_reqs,
+            skip_kv_gather=False,
+            local_cu_seq_lens=cu_seq_lens,
+            local_total_seq_lens=k_cap,
+            max_local_total_seq_lens=k_cap,
+        )
+        return DeepseekV32IndexerMetadata(
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_bound,
+            slot_mapping=compressed_slot_mapping,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_prefills=num_reqs,
+            num_prefill_tokens=num_tokens,
+            prefill=DeepseekV32IndexerPrefillMetadata(
+                [chunk],
+                max_prefill_seq_len=max_seq_bound,
+            ),
+            decode=None,
+            block_table=block_table,
+            static_prefill_full_cg=True,
+        )
+
     def _dcp_localize_decode_seq_lens(
         self,
         seq_lens: torch.Tensor,
@@ -1532,6 +1650,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
+
+        if (
+            common_attn_metadata.prefill_static_max_seq_len is not None
+            and num_decodes == 0
+            and num_prefills > 0
+            and self.cg_cu_seq_lens is not None
+        ):
+            return self._build_static_prefill_full_cg(
+                common_attn_metadata=common_attn_metadata,
+                compressed_slot_mapping=compressed_slot_mapping,
+                num_reqs=num_reqs,
+                num_tokens=num_tokens,
+            )
 
         prefill_metadata = None
         if num_prefills > 0:

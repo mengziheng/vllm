@@ -352,11 +352,16 @@ class AttentionGroup:
         )
 
     def build_metadata_for_cudagraph_capture(
-        self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        ubatch_idx: int = 0,
+        **kwargs,
     ) -> Any:
-        return self.get_metadata_builder(ubatch_idx).build_for_cudagraph_capture(
-            self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
-        )
+        builder = self.get_metadata_builder(ubatch_idx)
+        cm = self._with_kernel_block_table(common_attn_metadata, ubatch_idx)
+        if kwargs:
+            return builder.build(0, cm, **kwargs)
+        return builder.build_for_cudagraph_capture(cm)
 
     def _with_kernel_block_table(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0

@@ -100,6 +100,21 @@ A [CudaGraphManager][vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager] captur
 
 Its `dispatch()` method takes the batch's shape and returns the graph to run it with: a uniform decode batch takes the smallest decode graph of its query length that covers it, and any other batch takes the smallest compatible token-keyed graph. If no graph fits, it returns a descriptor with `CUDAGraphMode.NONE` for eager execution.
 
+### DeepSeek V4.1 pure-prefill FULL graphs
+
+On SM90 with Model Runner V2, set
+`--compilation-config '{"enable_prefill_full_cudagraph":true}'` to capture FULL
+CUDA graphs for eligible batches of prompts that have no computed tokens.
+Capture uses token-count and request-count buckets. The dispatcher checks the
+longest query and applies a padding limit to the larger buckets. Mixed batches,
+prefix-cache hits, and continuation chunks follow their existing routes.
+
+The feature is opt-in and targets the NVIDIA FlashMLA attention path. It
+requires data and pipeline parallel sizes of 1 and does not support context or
+expert parallelism, microbatching, LoRA, speculative decoding, or the sparse
+indexer logits path. The extra graphs increase startup work and can reduce
+memory available for the KV cache.
+
 ### `CUDAGraphWrapper`
 
 A [CUDAGraphWrapper][vllm.compilation.cuda_graph.CUDAGraphWrapper] instance wraps a runnable and simply mimics the runnable with appended CUDA Graphs abilities. Each wrapper instance is bound to a specific `runtime_mode`, which is restricted to `PIECEWISE` and `FULL` mode, and takes responsibility for capturing/replaying and passing through (directly calling) the runnable.  At runtime, each wrapper would:

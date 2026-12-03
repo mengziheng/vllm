@@ -808,6 +808,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            enable_prefill_full_cg=(
+                self.compilation_config.enable_prefill_full_cudagraph
+                and self.model_state.supports_prefill_full_cudagraph(self.attn_groups)
+            ),
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1866,11 +1870,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
+        pure_prefill = False
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
             if not batch_req_state.decode_graph_eligible:
-                # A query-length bound alone would admit a short prefill.
-                max_query_len = None
+                pure_prefill = (
+                    self.cudagraph_manager is not None
+                    and self.cudagraph_manager.enable_prefill_full_cg
+                    and self.dp_size == 1
+                    and self.pcp_manager is None
+                    and self.model_state.is_prefill_full_cudagraph_batch_eligible(
+                        batch_req_state,
+                        self.req_states,
+                        scheduler_output,
+                        self.decode_query_len,
+                    )
+                )
+                if not pure_prefill:
+                    # A query-length bound alone would admit a short prefill.
+                    max_query_len = None
             if self.pcp_manager is not None:
                 num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
                     batch_req_state.num_scheduled_tokens,
@@ -1907,6 +1925,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            pure_prefill=pure_prefill,
         )
 
         if batch_desc.num_tokens == 0:

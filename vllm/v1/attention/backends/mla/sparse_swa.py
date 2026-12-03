@@ -243,6 +243,7 @@ class DeepseekSparseSWAMetadata:
     prefill_window_size: int = 0
     prefill_max_model_len: int = 0
     prefill_max_num_batched_tokens: int = 0
+    prefill_static_max_seq_len: int | None = None
 
     # Per-layer-type FlashMLA tile-scheduler metadata. One FlashMLASchedMeta
     # per present DeepseekV4 layer type, shared across all ~60 layers of that type
@@ -587,6 +588,11 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
+        self.prefill_gather_lens_buffer = torch.zeros(
+            self.vllm_config.scheduler_config.max_num_seqs,
+            dtype=torch.int32,
+            device=self.device,
+        )
 
     def build(
         self,
@@ -795,6 +801,11 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
             tile_sched_c1a=tile_sched[_LAYER_TYPE_C1A],
             tile_sched_c2a=tile_sched[_LAYER_TYPE_C2A],
+            prefill_static_max_seq_len=(
+                common_attn_metadata.prefill_static_max_seq_len
+                if num_decodes == 0 and num_prefills > 0
+                else None
+            ),
             **deepseek_v4_fields,  # type: ignore[arg-type]
         )
 
@@ -973,9 +984,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # --- Prefill query metadata (single Triton kernel + CPU slicing) ---
         if num_prefills > 0:
             assert seq_lens_cpu is not None
-            pfx_gather_lens = torch.empty(
-                num_prefills, dtype=torch.int32, device=seq_lens.device
-            )
+            if num_prefills <= self.prefill_gather_lens_buffer.shape[0]:
+                pfx_gather_lens = self.prefill_gather_lens_buffer[:num_prefills]
+                pfx_gather_lens.zero_()
+            else:
+                pfx_gather_lens = torch.zeros(
+                    num_prefills, dtype=torch.int32, device=seq_lens.device
+                )
             _COMPUTE_PREFILL_METADATA_KERNEL(
                 pfx_gather_lens,
                 seq_lens,
@@ -986,8 +1001,12 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 self.window_size,
             )
 
-            result["prefill_seq_lens"] = seq_lens[num_decodes:]
-            result["prefill_seq_lens_cpu"] = seq_lens_cpu[num_decodes:]
+            result["prefill_seq_lens"] = seq_lens[
+                num_decodes : num_decodes + num_prefills
+            ]
+            result["prefill_seq_lens_cpu"] = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
             result["prefill_gather_lens"] = pfx_gather_lens
             result["prefill_query_lens_cpu"] = (
                 query_start_loc_cpu[num_decodes + 1 : num_decodes + num_prefills + 1]

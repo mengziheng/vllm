@@ -202,3 +202,53 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
         actual = manager.run(rows, states)
     for a, e in zip(actual, run_layers(*(t[rows] for t in states))):
         torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+
+def test_padded_scatter_in_full_cudagraph():
+    """In a pure-prefill FULL graph, unused tail entries of the static replay
+    rows point at scratch index `num_tokens` and must not overwrite valid rows."""
+
+    def run_layers(hidden, positions, ids, pre, post, mix, residual):
+        return residual + hidden[:, None], pre + positions[:, None].float()
+
+    num_tokens, t_replay = 16, 8
+    rows_buf = torch.full((t_replay,), num_tokens, dtype=torch.int64, device=DEVICE)
+    rows_buf[:3] = torch.tensor([2, 5, 15], device=DEVICE)
+    states = list(_states(num_tokens))
+    out_res = torch.empty_like(states[-1])
+    out_pre = torch.empty_like(states[3])
+
+    layers = DecoderReplayLayers(4, run_layers, MagicMock(), set(), "swa")
+    layers.replay_batch = ReplayBatch(
+        rows_buf,
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}),
+        padded_scatter=True,
+    )
+
+    s = torch.cuda.Stream(device=DEVICE)
+    s.wait_stream(torch.cuda.current_stream(DEVICE))
+    with torch.cuda.stream(s):
+        layers(*states)
+    torch.cuda.current_stream(DEVICE).wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s):
+        r_out, p_out = layers(*states)
+        out_res.copy_(r_out)
+        out_pre.copy_(p_out)
+
+    for kept in ([1, 7, 14], [0, 3, 9, 12, 15]):
+        rows_buf.fill_(num_tokens)
+        rows_idx = torch.tensor(kept, dtype=torch.int64, device=DEVICE)
+        rows_buf[: len(kept)] = rows_idx
+        states[0].uniform_(-2.0, 2.0)
+        graph.replay()
+        torch.accelerator.synchronize(DEVICE)
+
+        exp_r, exp_p = run_layers(*(None if t is None else t[rows_idx] for t in states))
+        full_r = torch.zeros_like(out_res)
+        full_p = torch.zeros_like(out_pre)
+        full_r[rows_idx] = exp_r
+        full_p[rows_idx] = exp_p
+        torch.testing.assert_close(out_res, full_r, rtol=0, atol=0)
+        torch.testing.assert_close(out_pre, full_p, rtol=0, atol=0)
