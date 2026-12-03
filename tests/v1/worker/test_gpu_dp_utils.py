@@ -64,3 +64,88 @@ def test_dispatch_dp1_returns_no_sync():
         allow_skip_drafts=True,
     )
     assert sync is None
+
+
+def test_prefill_full_cudagraph_dispatch_and_padding_gate():
+    """Pure-prefill FULL buckets match only `pure_prefill=True` batches, never
+    shadow decode graphs, and fall back to PIECEWISE above max_padding_ratio."""
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CompilationConfig
+    from vllm.v1.worker.gpu import cudagraph_utils as cgu
+
+    comp = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        use_breakable_cudagraph=False,
+        max_cudagraph_capture_size=2048,
+        prefill_cudagraph_capture_token_sizes=[256, 512, 1024, 2048],
+        decode_cudagraph_capture_request_sizes=[1, 8, 32],
+        enable_prefill_full_cudagraph=True,
+        prefill_full_cudagraph_token_sizes=[512, 1024, 2048],
+        prefill_full_cudagraph_request_buckets=[1, 8, 32],
+        prefill_full_cudagraph_max_padding_ratio=1.35,
+        prefill_full_cudagraph_padding_gate_min_tokens=1025,
+    )
+    vllm_cfg = SimpleNamespace(
+        compilation_config=comp,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4, data_parallel_size=1),
+        cache_config=SimpleNamespace(use_kda_recoverssm=False),
+        uniform_decode_query_len=1,
+    )
+    with (
+        mock.patch.object(cgu, "get_pp_group") as pp_mock,
+        mock.patch.object(cgu, "current_platform") as plat_mock,
+    ):
+        pp_mock.return_value = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        plat_mock.get_global_graph_pool.return_value = "pool"
+        mgr = cgu.CudaGraphManager(
+            vllm_cfg,
+            device=None,  # type: ignore[arg-type]
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            decode_query_lens={1: 64},
+            enable_prefill_full_cg=True,
+        )
+    mgr._graphs_captured = True
+
+    # 1. Uniform decode still dispatches to uniform decode FULL graph.
+    dec = mgr.dispatch(
+        num_reqs=4, num_tokens=4, uniform_token_count=1, num_active_loras=0
+    )
+    assert dec.cg_mode == CUDAGraphMode.FULL
+    assert dec.uniform_token_count == 1 and not dec.pure_prefill
+
+    # 2. Sub-1025 pure prefill ignores padding gate (520 -> 1024, 1.97x).
+    pf_mid = mgr.dispatch(
+        num_reqs=3,
+        num_tokens=520,
+        uniform_token_count=None,
+        num_active_loras=0,
+        max_query_len=300,
+        pure_prefill=True,
+    )
+    assert pf_mid.cg_mode == CUDAGraphMode.FULL and pf_mid.pure_prefill
+    assert (pf_mid.num_tokens, pf_mid.num_reqs) == (1024, 8)
+
+    # 3. Above 1025 tokens, excessive padding (1056 -> 2048) falls back to PIECEWISE.
+    pf_cliff = mgr.dispatch(
+        num_reqs=1,
+        num_tokens=1056,
+        uniform_token_count=None,
+        num_active_loras=0,
+        max_query_len=1056,
+        pure_prefill=True,
+    )
+    assert pf_cliff.cg_mode == CUDAGraphMode.PIECEWISE and not pf_cliff.pure_prefill
+
+    # 4. Above 1025 tokens, bounded padding (1600 -> 2048) uses FULL graph.
+    pf_near = mgr.dispatch(
+        num_reqs=1,
+        num_tokens=1600,
+        uniform_token_count=None,
+        num_active_loras=0,
+        max_query_len=1600,
+        pure_prefill=True,
+    )
+    assert pf_near.cg_mode == CUDAGraphMode.FULL and pf_near.pure_prefill
+    assert (pf_near.num_tokens, pf_near.num_reqs) == (2048, 1)

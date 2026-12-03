@@ -244,6 +244,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    pure_prefill: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +285,8 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        pure_prefill: Whether this batch is an eligible pure-prefill step that
+            may match pure-prefill FULL CUDA graph buckets when `dp_size == 1`.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -312,6 +315,7 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
+            pure_prefill=pure_prefill and dp_size == 1 and dp_sync_state is None,
         )
 
     if dp_size == 1:

@@ -36,6 +36,7 @@ class ReplayBatch:
     forward_context: ForwardContext
     run_graph: Callable[..., tuple[torch.Tensor, ...]] | None = None
     num_padded: int | None = None
+    padded_scatter: bool = False
 
 
 class DecoderReplayLayers:
@@ -123,6 +124,12 @@ class DecoderReplayLayers:
         with override_forward_context(replay_batch.forward_context):
             if replay_batch.run_graph is not None:
                 row_outputs = replay_batch.run_graph(rows, inputs)
+            elif replay_batch.padded_scatter:
+                safe_rows = rows.clamp(max=hidden_states.shape[0] - 1)
+                row_inputs = [
+                    None if t is None else t.index_select(0, safe_rows) for t in inputs
+                ]
+                row_outputs = self.run_layers(*row_inputs)
             else:
                 row_inputs = [
                     None if t is None else t.index_select(0, rows) for t in inputs
@@ -138,6 +145,13 @@ class DecoderReplayLayers:
                 row_outputs = self.run_layers(*row_inputs)
         # The trimmed rows' outputs stay zero; nothing reads them.
         num_tokens = hidden_states.shape[0]
+        if replay_batch.padded_scatter:
+            results = []
+            for out in row_outputs:
+                buf = out.new_zeros((num_tokens + 1, *out.shape[1:]))
+                buf.index_copy_(0, rows, out[: rows.numel()])
+                results.append(buf[:num_tokens])
+            return tuple(results)
         return tuple(
             out.new_zeros((num_tokens, *out.shape[1:])).index_copy_(
                 0, rows, out[: rows.numel()]

@@ -1615,7 +1615,10 @@ class DeepseekV4Indexer(nn.Module):
             indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
-                and not torch.cuda.is_current_stream_capturing()
+                and (
+                    not torch.cuda.is_current_stream_capturing()
+                    or indexer_metadata.static_prefill_full_cg
+                )
             ):
                 # candidates num smaller than topk, every candidate is selected
                 # but we still need to build k cache
@@ -1623,8 +1626,12 @@ class DeepseekV4Indexer(nn.Module):
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
+                    positions.shape[0]
+                    if indexer_metadata.static_prefill_full_cg
+                    else (
+                        indexer_metadata.num_decode_tokens
+                        + indexer_metadata.num_prefill_tokens
+                    )
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](

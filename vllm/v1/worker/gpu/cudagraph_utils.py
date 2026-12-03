@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+import numpy as np
 import torch
 import torch.nn as nn
 from tqdm import tqdm
@@ -71,6 +72,10 @@ class AttentionState(NamedTuple):
     slot_mappings: dict[str, torch.Tensor]
 
 
+DEFAULT_PREFILL_FULL_CG_TOKEN_SIZES = (256, 384, 512, 768, 1024, 1536, 2048)
+DEFAULT_PREFILL_FULL_CG_REQ_BUCKETS = (1, 8, 32, 128)
+
+
 @dataclass(frozen=True)
 class BatchExecutionDescriptor:
     """Describes the shape of the batch and CG mode to run; this is used to make shape
@@ -87,6 +92,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    pure_prefill: bool = False
 
 
 def make_cudagraph_stats(
@@ -120,7 +126,29 @@ def _is_compatible(
     num_active_loras: int,
     max_query_len: int | None,
     num_ubatches: int,
+    pure_prefill: bool = False,
+    max_prefill_pad_ratio: float | None = None,
+    prefill_pad_gate_min_tokens: int = 0,
 ) -> bool:
+    if desc.pure_prefill:
+        if not pure_prefill or max_query_len is None or desc.max_query_len is None:
+            return False
+        if (
+            max_prefill_pad_ratio is not None
+            and num_tokens > 0
+            and desc.num_tokens >= prefill_pad_gate_min_tokens
+            and desc.num_tokens > num_tokens * max_prefill_pad_ratio
+        ):
+            return False
+        return (
+            desc.max_query_len >= max_query_len
+            and (desc.num_reqs is not None and desc.num_reqs >= num_reqs)
+            and desc.num_tokens >= num_tokens
+            and desc.num_active_loras == num_active_loras
+            and desc.num_ubatches == num_ubatches
+        )
+    if pure_prefill and desc.max_query_len is not None:
+        return False
     # desc.uniform_token_count=None (PIECEWISE) can handle any uniform_token_count
     # desc.num_reqs=None means no request padding needed (PIECEWISE)
     # desc.max_query_len=None means the graph does not constrain query length; a
@@ -173,9 +201,11 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        enable_prefill_full_cg: bool = False,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
+        self.enable_prefill_full_cg = enable_prefill_full_cg
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -382,13 +412,61 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     token_keyed_descs.append(ubatch_desc)
 
+        prefill_full_descs: list[BatchExecutionDescriptor] = []
+        if self.enable_prefill_full_cg:
+            max_batched = self.vllm_config.scheduler_config.max_num_batched_tokens
+            raw_pf_sizes = compilation_config.prefill_full_cudagraph_token_sizes
+            pf_sizes = sorted(
+                {
+                    s
+                    for s in (
+                        DEFAULT_PREFILL_FULL_CG_TOKEN_SIZES
+                        if raw_pf_sizes is None
+                        else raw_pf_sizes
+                    )
+                    if 2 <= s <= max_batched
+                }
+            )
+            raw_pf_reqs = compilation_config.prefill_full_cudagraph_request_buckets
+            pf_reqs_cfg = (
+                DEFAULT_PREFILL_FULL_CG_REQ_BUCKETS
+                if raw_pf_reqs is None
+                else raw_pf_reqs
+            )
+            for t in pf_sizes:
+                max_r = min(t // 2, self.max_num_reqs)
+                rs = sorted(
+                    {r for r in pf_reqs_cfg if 1 <= r <= max_r}
+                    | ({max_r} if max_r >= 1 else set())
+                )
+                for r, num_active_loras in product(rs, self.lora_capture_cases):
+                    max_q = min(t, 512) if r >= 32 else t
+                    prefill_full_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=CUDAGraphMode.FULL,
+                            num_tokens=t,
+                            num_reqs=r,
+                            uniform_token_count=None,
+                            max_query_len=max_q,
+                            num_active_loras=num_active_loras,
+                            pure_prefill=True,
+                        )
+                    )
+
         descs_by_mode: defaultdict[CUDAGraphMode, list[BatchExecutionDescriptor]] = (
             defaultdict(list)
         )
-        for desc in decode_descs + token_keyed_descs:
+        for desc in prefill_full_descs + decode_descs + token_keyed_descs:
             descs_by_mode[desc.cg_mode].append(desc)
         for mode, descs in descs_by_mode.items():
-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
+            descs.sort(
+                key=lambda d: (
+                    d.num_tokens,
+                    d.pure_prefill,
+                    (d.num_reqs or 0) if d.pure_prefill else 0,
+                ),
+                reverse=True,
+            )
             self._capture_descs[mode] = descs
 
         # A uniform decode batch looks up its request count among the graphs of
@@ -409,6 +487,23 @@ class CudaGraphManager:
             self._decode_descs[decode_key] = table
 
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            if mode == CUDAGraphMode.PIECEWISE and prefill_full_descs:
+                pf_sorted = sorted(
+                    prefill_full_descs,
+                    key=lambda d: (d.num_tokens, d.num_reqs or 0),
+                )
+                for num_active_loras in self.lora_capture_cases:
+                    lora_pf = [
+                        d for d in pf_sorted if d.num_active_loras == num_active_loras
+                    ]
+                    if not lora_pf:
+                        continue
+                    max_pf_tok = lora_pf[-1].num_tokens
+                    for i in range(2, max_pf_tok + 1):
+                        fitting = [d for d in lora_pf if d.num_tokens >= i]
+                        self._candidates.setdefault((i, num_active_loras), []).extend(
+                            fitting
+                        )
             mode_descs = sorted(
                 (d for d in token_keyed_descs if d.cg_mode == mode),
                 key=lambda d: d.num_tokens,
@@ -563,6 +658,7 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        pure_prefill: bool = False,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -582,6 +678,10 @@ class CudaGraphManager:
                 n = cdiv(num_tokens, uniform_token_count)
                 if n < len(decode_descs):
                     candidates = [decode_descs[n], *candidates]
+            pad_ratio = self.compilation_config.prefill_full_cudagraph_max_padding_ratio
+            pad_gate_min = (
+                self.compilation_config.prefill_full_cudagraph_padding_gate_min_tokens
+            )
             for desc in candidates:
                 if _is_compatible(
                     desc,
@@ -591,6 +691,9 @@ class CudaGraphManager:
                     effective_loras,
                     max_query_len,
                     num_ubatches,
+                    pure_prefill=pure_prefill,
+                    max_prefill_pad_ratio=pad_ratio,
+                    prefill_pad_gate_min_tokens=pad_gate_min,
                 ):
                     return desc
         return BatchExecutionDescriptor(
@@ -644,6 +747,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        enable_prefill_full_cg: bool = False,
     ):
         super().__init__(
             vllm_config,
@@ -653,6 +757,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            enable_prefill_full_cg=enable_prefill_full_cg,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -803,6 +908,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                pure_prefill=desc.pure_prefill,
             )
 
             # Capture with dummy rows marked as padding.
@@ -896,6 +1002,7 @@ def prepare_inputs_to_capture(
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
     slot_mappings_buffer: torch.Tensor | None = None,
+    pure_prefill: bool = False,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -904,6 +1011,20 @@ def prepare_inputs_to_capture(
     input_batch = InputBatch.make_dummy(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
+    if full_cudagraph and pure_prefill:
+        input_batch.is_prefilling_np[:] = True
+        input_batch.has_prefill = True
+        input_batch.decode_graph_eligible = False
+        input_batch.prefill_len_np[:] = input_batch.num_scheduled_tokens
+        pos_np = np.concatenate(
+            [
+                np.arange(int(q), dtype=np.int64)
+                for q in input_batch.num_scheduled_tokens
+            ]
+        )
+        input_buffers.positions[:num_tokens].copy_(
+            torch.from_numpy(pos_np).to(device=input_buffers.device)
+        )
     if pcp_manager is not None:
         input_batch = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
 
@@ -962,9 +1083,12 @@ def prepare_inputs_to_capture(
     # In summary: We always generate attention metadata for both FULL and PIECEWISE
     # CUDA graphs, setting for_capture=True for FULL graphs, and for_capture=False
     # for PIECEWISE graphs, to ensure correct execution and capture.
+    capture_cg_mode = (
+        CUDAGraphMode.FULL if (full_cudagraph and pure_prefill) else CUDAGraphMode.NONE
+    )
     attn_metadata = model_state.prepare_attn(
         input_batch,
-        CUDAGraphMode.NONE,
+        capture_cg_mode,
         input_block_tables,
         slot_mappings,
         attn_groups,
@@ -1133,6 +1257,8 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real ``initialize_kv_cache`` starts from a clean slate."""
     torch.accelerator.synchronize()
+    if hasattr(runner.model_state, "teardown_profiling_state"):
+        runner.model_state.teardown_profiling_state()
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
     # Invalidate the align-mode Mamba group metadata cached from the
